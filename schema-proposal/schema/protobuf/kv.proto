@@ -1,0 +1,163 @@
+syntax = "proto3";
+
+package ChakraProtoMsg;
+
+// rank_id, in every message of this file, names one rank uniquely across the whole
+// trace. How a rank_id maps to a host, cache server or server-local rank must be
+// derived separately.
+
+// chunk_hash and chunk_hashes, in every message of this file, identify a chunk within
+// one trace. The same chunk has the same hash in two traces only if both producers seed
+// the hash the same way.
+
+// Data dependencies (Node.data_deps) between KV operations and compute:
+//   - a COMP_NODE reading retrieved KV depends on the EVENT_NODE closing the retrieve span
+//   - a node opening a store span depends on the COMP_NODE that produced the stored KV
+
+// A node holding one of the following messages opens a span:
+//   - KVBatchRetrieveGlobal
+//   - KVBatchRetrieveRank,
+//   - KVBatchStoreGlobal
+//   - KVBatchStoreRank,
+//   - KVBatchLookupGlobal
+//   - KVBatchLookupRank
+//   - KVChunkCopy
+// closed by an EVENT_NODE with a corresponding start_id (see EventInfo in et_def.proto)
+message KVInfo {
+  oneof detail {
+    KVBatchRetrieveGlobal batch_retrieve_global = 1;
+    KVBatchRetrieveRank batch_retrieve_rank = 2;
+    KVBatchStoreGlobal batch_store_global = 3;
+    KVBatchStoreRank batch_store_rank = 4;
+    KVChunkCopy chunk_copy = 5;
+    KVTransfer kvt = 6;
+    KVBatchLookupGlobal batch_lookup_global = 7;
+    KVBatchLookupRank batch_lookup_rank = 8;
+  }
+}
+
+message KVBatchRetrieveGlobal {
+  uint64 chunk_count = 1;
+
+  // Chunk identifiers in logical token-sequence order.
+  repeated int64 chunk_hashes = 2;
+
+  // Number of tokens actually retrieved from each chunk,
+  // in the same order as chunk_hashes.
+  repeated uint32 chunk_token_counts = 3;
+
+  optional uint64 request_id = 4; // ID of the request node (InferenceRequestInfo)
+
+  // Bytes moved over all ranks; the sum of KVChunkCopy.bytes if chunk copies are traced.
+  uint64 bytes = 5;
+
+  // Set when every chunk has the same source and destination; otherwise
+  // KVBatchLookupRank.segments and KVChunkCopy give them per chunk.
+  KVEndpoint src = 6;
+  KVEndpoint dst = 7;
+}
+
+message KVBatchRetrieveRank {
+  uint64 batch_retrieve_global_id = 1; // ID of the corresponding KVBatchRetrieveGlobal node
+  uint64 rank_id = 2;
+}
+
+message KVBatchStoreGlobal {
+  uint64 chunk_count = 1;
+  repeated int64 chunk_hashes = 2;
+  repeated uint32 chunk_token_counts = 3;
+
+  optional uint64 request_id = 4; // ID of the request node (InferenceRequestInfo)
+
+  // Bytes moved over all ranks; the sum of KVChunkCopy.bytes if chunk copies are traced.
+  uint64 bytes = 5;
+
+  // Set when every chunk has the same source and destination; otherwise
+  // KVChunkCopy gives them per chunk.
+  KVEndpoint src = 6;
+  KVEndpoint dst = 7;
+}
+
+message KVBatchStoreRank {
+  uint64 batch_store_global_id = 1; // ID of the corresponding KVBatchStoreGlobal node
+  uint64 rank_id = 2;
+}
+
+
+// Whether an endpoint is a cache tier or a buffer.
+enum KVEndpointKind {
+  KV_KIND_UNKNOWN = 0;
+  KV_KIND_TIER = 1;
+  KV_KIND_BUFFER = 2;
+}
+
+// What backs an endpoint's bytes, decided by how they are accessed,
+// not by where the device sits.
+enum KVEndpointBacking {
+  KV_BACKING_UNKNOWN = 0;
+  KV_BACKING_GPU = 1;    // HBM
+  KV_BACKING_CPU = 2;    // host memory
+  KV_BACKING_DISK = 3;
+  KV_BACKING_OTHER = 4;
+}
+
+// src or dst of a chunk copy, or where a lookup found chunks.
+message KVEndpoint {
+  KVEndpointKind kind = 1;
+  KVEndpointBacking backing = 2;
+
+  // ie cpu-tier, cpu-staging, etc...
+  // Can also differentiate different endpoints that
+  // share the same kind and backing.
+  string label = 3;
+}
+
+// Bytes of one chunk, or one rank's shard of a chunk, copied from src to dst.
+message KVChunkCopy {
+  int64 chunk_hash = 1;
+  optional uint64 rank_id = 2;
+  KVEndpoint src = 3;
+  KVEndpoint dst = 4;
+  uint64 bytes = 5;
+}
+
+message KVTransfer {
+  uint64 bytes = 1; // size of transfer
+}
+
+// Consecutive hit chunks that the lookup chose to serve from one place.
+message KVLookupSegment {
+  KVEndpoint location = 1;
+  uint32 chunk_count = 2;
+}
+
+// One prefix lookup for one request
+message KVBatchLookupGlobal {
+  // Chunks queried in token order
+  repeated int64 chunk_hashes = 1;
+  repeated uint32 chunk_token_counts = 2;
+
+  uint64 engine_hit_tokens = 3; // Token count already in HBM at the time of this lookup
+  uint64 start_chunk = 4; // Chunks before this index were not searched
+
+  // The agreed hit is chunks [0, hit_end_chunk), with hit_end_chunk >= start_chunk.
+  // Minimum of the KVBatchLookupRank hit_end_chunk values.
+  uint64 hit_end_chunk = 5;
+
+  optional uint64 request_id = 6; // ID of the request node (InferenceRequestInfo)
+}
+
+message KVBatchLookupRank {
+  uint64 batch_lookup_global_id = 1;  // ID of the corresponding KVBatchLookupGlobal node
+  uint64 rank_id = 2;
+
+  // This rank's hit is chunks [0, hit_end_chunk), with
+  // hit_end_chunk >= the global start_chunk. It may exceed the global
+  // hit_end_chunk.
+  uint64 hit_end_chunk = 3;
+
+  // Where chunks [start_chunk, hit_end_chunk) were chosen to be
+  // served from. Order of segments corresponds with chunk index order.
+  // When present, the chunk_counts sum to hit_end_chunk - start_chunk.
+  repeated KVLookupSegment segments = 4;
+}
